@@ -147,6 +147,8 @@ class PDFAttributedTextObject: PDFRenderObject {
         // Restore context to pre manipulation
         context.restoreGState()
 
+        drawInlineAttachments(in: frameRef, context: context)
+
         // If debugging is enabled, draw a outline around the text
         if generator.debug {
             PDFGraphics.drawRect(in: context, rect: frame,
@@ -253,9 +255,112 @@ class PDFAttributedTextObject: PDFRenderObject {
 
             return NSAttributedString(string: simple.text, attributes: attributes)
         } else if let attributedText = attributedText {
-            return attributedText.text
+            return Self.preparingInlineAttachments(in: attributedText.text)
         } else {
             throw PDFError.textObjectIsNil
+        }
+    }
+
+    /// Adds Core Text run delegates so inline attachments participate in line
+    /// measurement, wrapping, and pagination.
+    static func preparingInlineAttachments(in text: NSAttributedString) -> NSAttributedString {
+        let result = NSMutableAttributedString(attributedString: text)
+        let range = NSRange(location: 0, length: result.length)
+
+        result.enumerateAttribute(.pdfInlineAttachment, in: range) { value, attachmentRange, _ in
+            guard let attachment = value as? PDFInlineAttachment else { return }
+
+            let retainedAttachment = Unmanaged.passRetained(attachment)
+            var callbacks = CTRunDelegateCallbacks(
+                version: kCTRunDelegateVersion1,
+                dealloc: { reference in
+                    Unmanaged<PDFInlineAttachment>.fromOpaque(reference).release()
+                },
+                getAscent: { reference in
+                    return Unmanaged<PDFInlineAttachment>.fromOpaque(reference)
+                        .takeUnretainedValue()
+                        .ascent
+                },
+                getDescent: { reference in
+                    return Unmanaged<PDFInlineAttachment>.fromOpaque(reference)
+                        .takeUnretainedValue()
+                        .descent
+                },
+                getWidth: { reference in
+                    return Unmanaged<PDFInlineAttachment>.fromOpaque(reference)
+                        .takeUnretainedValue()
+                        .width
+                }
+            )
+
+            guard let delegate = CTRunDelegateCreate(&callbacks, retainedAttachment.toOpaque()) else {
+                retainedAttachment.release()
+                return
+            }
+            result.addAttribute(
+                NSAttributedString.Key(kCTRunDelegateAttributeName as String),
+                value: delegate,
+                range: attachmentRange
+            )
+        }
+        return result
+    }
+
+    /// Returns document-space frames for every inline attachment in `frameRef`.
+    static func inlineAttachmentFrames(
+        in frameRef: CTFrame,
+        documentFrame: CGRect
+    ) -> [(attachment: PDFInlineAttachment, frame: CGRect)] {
+        guard let lines = CTFrameGetLines(frameRef) as? [CTLine], !lines.isEmpty else {
+            return []
+        }
+
+        var lineOrigins = [CGPoint](repeating: .zero, count: lines.count)
+        CTFrameGetLineOrigins(frameRef, CFRange(location: 0, length: 0), &lineOrigins)
+
+        var result: [(attachment: PDFInlineAttachment, frame: CGRect)] = []
+        for (line, lineOrigin) in zip(lines, lineOrigins) {
+            guard let runs = CTLineGetGlyphRuns(line) as? [CTRun] else { continue }
+
+            for run in runs {
+                let attributes = CTRunGetAttributes(run) as NSDictionary
+                guard let attachment = attributes[NSAttributedString.Key.pdfInlineAttachment]
+                    as? PDFInlineAttachment
+                else {
+                    continue
+                }
+
+                var runPosition = CGPoint.zero
+                CTRunGetPositions(run, CFRange(location: 0, length: 1), &runPosition)
+
+                let baseline = lineOrigin.y + runPosition.y
+                let attachmentFrame = CGRect(
+                    x: documentFrame.minX + lineOrigin.x + runPosition.x,
+                    y: documentFrame.minY + documentFrame.height - baseline - attachment.ascent,
+                    width: attachment.width,
+                    height: attachment.ascent + attachment.descent
+                )
+                result.append((attachment, attachmentFrame))
+            }
+        }
+        return result
+    }
+
+    private func drawInlineAttachments(in frameRef: CTFrame, context: PDFContext) {
+        for (attachment, attachmentFrame) in Self.inlineAttachmentFrames(
+            in: frameRef,
+            documentFrame: frame
+        ) {
+            let cgImage: CGImage?
+            #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
+                cgImage = attachment.image.cgImage
+            #else
+                cgImage = attachment.image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            #endif
+
+            if let cgImage {
+                context.draw(image: cgImage, in: attachmentFrame, flipped: true)
+            }
         }
     }
 
